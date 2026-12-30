@@ -23,16 +23,22 @@
 //
 // Форматы сообщений (пп. 7–9):
 //
-//	запрос:  new_certificate <длина> <body>
-//	ответ:   <код> <длина> <body>
+//	запрос:  new_certificate <длина> <body>\n
+//	ответ:   <код> <длина> <body>\x01
 //
-// где <длина> — количество байт в <body>, между полями ровно один пробел,
-// <код> — строка из латинских букв, цифр и символа подчеркивания.
+// где <длина> — количество байт в <body>, между полями ровно один пробел.
+// После тела запроса поток завершает символ конца строки '\n': он
+// вычитывается и пересылается дочернему процессу вместе с запросом. Если
+// вход закрылся сразу после тела запроса (EOF вместо '\n'), запрос
+// считается валидным и последнего. Ответ не разбирается: он вычитывается
+// полностью до терминатора 0x01 (включая его) и пересылается как есть.
 //
-// Дочерний процесс security_file_certgen после тела каждого ответа пишет
-// байт-терминатор 0x01; обёртка пересылает его (как и любые оставшиеся
-// байты после последнего ответа) без изменений, чтобы выход побайтово
-// совпадал с прямым запуском дочернего процесса.
+// Дочерний процесс security_file_certgen завершает каждый ответ байтом-
+// терминатором 0x01. Ответ вычитывается полностью до терминатора (включая
+// его) и пересылается как есть, без разбора и без извлечения длины. Оставшиеся
+// после последнего ответа байты (в том числе неполный ответ, если вход
+// оборвался) тоже пересылаются, чтобы выход побайтово совпадал с прямым
+// запуском дочернего процесса.
 //
 // Ввод-вывод stdin/stdout вынесен в платформозависимые newStdinReader/
 // newStdoutWriter (stdio_windows.go / stdio_other.go): под Windows Squid
@@ -50,7 +56,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
 )
 
@@ -61,9 +66,14 @@ const requestCommand = "new_certificate"
 // <длина> не должно приводить к выделению огромного буфера.
 const maxBodySize = 1 << 28 // 256 МиБ
 
-// responseCodeRe — допустимые символы кода ответа: латинские буквы,
-// цифры и подчеркивание (п. 8.1).
-var responseCodeRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+// maxResponseSize — защитный ограничитель размера ответа: дочерний процесс,
+// не присылающий терминатор, не должен заставлять буферизовать неограниченный
+// объём данных.
+const maxResponseSize = 1 << 26 // 64 МиБ
+
+// errResponseTooLarge — ответ превысил maxResponseSize и не содержит
+// терминатора.
+var errResponseTooLarge = errors.New("размер ответа превышен максимум")
 
 // message — разобранное сообщение: первое поле (команда запроса или код
 // ответа), длина, тело и исходные байты в каноническом формате
@@ -163,9 +173,10 @@ func main() {
 	// потерять буферизованные байты между итерациями.
 	stdin := bufio.NewReader(stdinReader)
 	childOut := bufio.NewReader(childStdout)
+loop:
 	for {
 		// П. 5.4: читаем запрос из stdin.
-		req, err := readRequest(stdin)
+		req, endAfterBody, err := readRequest(stdin)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				logger.Printf("stdin закрыт, завершаем работу")
@@ -185,55 +196,53 @@ func main() {
 			break
 		}
 
-		// Дочерний процесс (security_file_certgen) пишет байт-терминатор
-		// 0x01 после тела каждого ответа. Читаем и пересылаем эти байты,
-		// чтобы выход побайтово совпадал с прямым запуском дочернего
-		// процесса. Вызов стоит после отправки запроса: если терминаторов
-		// в потоке нет, Peek(1) дождется байтов следующего ответа.
-		term, terr := skipResponseTerminators(childOut)
-		if len(term) > 0 {
-			logger.Printf("терминатор ответа (%d байт)", len(term))
-			logRaw(logger, logFile1, "терминатор", term)
-			if werr := stdoutW.WriteAll(term); werr != nil {
-				logger.Printf("ошибка записи терминатора в stdout: %v", werr)
+		// П. 5.7: читаем ответ из stdout дочернего процесса полностью —
+		// до байта-терминатора 0x01 (включая его). Ответ не разбирается:
+		// длина из него не извлекается, весь фрагмент пересылается как есть.
+		resp, rerr := readTerminatedResponse(childOut)
+		if rerr == nil {
+			logger.Printf("получен ответ: %d байт (включая терминатор)", len(resp))
+			logRaw(logger, logFile1, "ответ", resp) // п. 5.8
+			// П. 5.9: пишем ответ в stdout.
+			if werr := stdoutW.WriteAll(resp); werr != nil {
+				logger.Printf("фатальная ошибка: не удалось записать ответ в stdout: %v", werr)
+				break loop
+			}
+			if endAfterBody {
+				logger.Printf("вход закрылся сразу после тела запроса, завершаем работу")
+				break loop
+			}
+			continue
+		}
+		if errors.Is(rerr, errResponseTooLarge) {
+			logger.Printf("фатальная ошибка: %v", rerr)
+			fmt.Fprintln(os.Stderr, "ошибка: некорректный ответ дочернего процесса")
+			break loop
+		}
+		if len(resp) > 0 {
+			// Вход оборвался до терминатора: пересылаем прочитанные байты,
+			// чтобы выход побайтово совпадал с прямым запуском дочернего
+			// процесса.
+			logger.Printf("ответ неполный (прочитано %d байт): %v", len(resp), rerr)
+			logRaw(logger, logFile1, "неполный ответ", resp)
+			if werr := stdoutW.WriteAll(resp); werr != nil {
+				logger.Printf("ошибка записи неполного ответа в stdout: %v", werr)
 			}
 		}
-		if terr != nil {
-			if errors.Is(terr, io.EOF) {
-				logger.Printf("дочерний процесс закрыл stdout, завершаем работу")
-			} else {
-				logger.Printf("ошибка чтения stdout дочернего процесса: %v", terr)
-				fmt.Fprintln(os.Stderr, "ошибка: ошибка чтения stdout дочернего процесса")
-			}
-			break
+		if errors.Is(rerr, io.EOF) {
+			logger.Printf("дочерний процесс закрыл stdout, завершаем работу")
+		} else {
+			logger.Printf("ошибка чтения ответа из stdout дочернего процесса: %v", rerr)
+			fmt.Fprintln(os.Stderr, "ошибка: ошибка чтения ответа дочернего процесса")
 		}
-
-		// П. 5.7: читаем ответ из stdout дочернего процесса.
-		resp, err := readResponse(childOut)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				logger.Printf("дочерний процесс закрыл stdout, завершаем работу")
-			} else {
-				logger.Printf("ошибка чтения ответа из stdout дочернего процесса: %v", err)
-				fmt.Fprintln(os.Stderr, "ошибка: некорректный ответ дочернего процесса")
-			}
-			break
-		}
-		logger.Printf("получен ответ: код=%s длина=%d байт_всего=%d",
-			resp.first, resp.length, len(resp.raw))
-		logRaw(logger, logFile1, "ответ", resp.raw) // п. 5.8
-		// П. 5.9: пишем ответ в stdout.
-		if werr := stdoutW.WriteAll(resp.raw); werr != nil {
-			logger.Printf("фатальная ошибка: не удалось записать ответ в stdout: %v", werr)
-			break
-		}
+		break loop
 	}
 
 	// Закрываем stdin дочернего процесса, чтобы он увидел конец ввода.
 	childStdin.Close()
 
-	// Дочитываем остаток stdout дочернего процесса (например, терминатор
-	// последнего ответа) и пересылаем его в stdout: выход должен
+	// Дочитываем остаток stdout дочернего процесса (например, хвостовые
+	// данные, не вошедшие в ответ) и пересылаем его в stdout: выход должен
 	// побайтово совпадать с прямым запуском дочернего процесса.
 	rest, derr := io.ReadAll(childOut)
 	if derr != nil {
@@ -264,56 +273,69 @@ func main() {
 }
 
 // responseTerminator — байт, которым security_file_certgen завершает
-// каждое сообщение-ответ (пишется сразу после тела ответа).
+// каждое сообщение-ответ; чтение ответа продолжается до этого байта
+// (включая его).
 const responseTerminator = byte(0x01)
 
-// skipResponseTerminators читает байты-терминаторы (0x01), которыми
-// дочерний процесс завершил тела предыдущих ответов. Возвращает прочитанные
-// байты и ошибку, с которой закончилось чтение (io.EOF — если вход закрыт).
-// Если терминаторов в потоке нет, блокируется до появления следующего байта
-// (начала ответа) или закрытия входа: вызывается после отправки запроса.
-func skipResponseTerminators(r *bufio.Reader) ([]byte, error) {
-	var term []byte
+// readTerminatedResponse вычитывает из stdout дочернего процесса ответ
+// полностью — до байта-терминатора 0x01 (включая его). Ответ не разбирается:
+// возвращённые байты пересылаются как есть. Если вход закрылся (или
+// произошла ошибка) до терминатора, возвращаются прочитанные байты и
+// ошибка чтения (io.EOF — если вход закрыт).
+func readTerminatedResponse(r *bufio.Reader) ([]byte, error) {
+	var chunk []byte
 	for {
-		b, err := r.Peek(1)
+		b, err := r.ReadByte()
 		if err != nil {
-			return term, err
+			return chunk, err
 		}
-		if b[0] != responseTerminator {
-			return term, nil
+		chunk = append(chunk, b)
+		if b == responseTerminator {
+			return chunk, nil
 		}
-		r.Discard(1)
-		term = append(term, responseTerminator)
+		if len(chunk) > maxResponseSize {
+			return chunk, fmt.Errorf("%w: %d байт", errResponseTooLarge, maxResponseSize)
+		}
 	}
 }
 
 // readRequest читает запрос формата "new_certificate <длина> <body>"
-// (п. 7) и проверяет, что команда равна new_certificate.
-func readRequest(r *bufio.Reader) (*message, error) {
+// (п. 7) и проверяет, что команда равна new_certificate. После тела
+// запроса вычитывается завершающий символ конца строки '\n': он входит в
+// пересылаемые дочернему процессу байты. Второе возвращаемое значение
+// равно true, если вход закрылся сразу после тела (EOF вместо '\n'):
+// запрос при этом валиден, но последующих запросов не будет.
+func readRequest(r *bufio.Reader) (*message, bool, error) {
 	first, err := readField(r)
 	if err != nil {
-		return nil, fmt.Errorf("команда запроса: %w", err)
+		return nil, false, fmt.Errorf("команда запроса: %w", err)
 	}
 	if first != requestCommand {
-		return nil, fmt.Errorf("ожидалась команда %q, получено %q", requestCommand, first)
+		return nil, false, fmt.Errorf("ожидалась команда %q, получено %q", requestCommand, first)
 	}
-	return readMessage(r, first)
-}
-
-// readResponse читает ответ формата "<код> <длина> <body>" (пп. 8, 8.1).
-func readResponse(r *bufio.Reader) (*message, error) {
-	first, err := readField(r)
+	msg, err := readMessage(r, first)
 	if err != nil {
-		return nil, fmt.Errorf("код ответа: %w", err)
+		return nil, false, err
 	}
-	if !responseCodeRe.MatchString(first) {
-		return nil, fmt.Errorf("недопустимый код ответа %q", first)
+	// После тела запроса вычитываем один символ — конец строки.
+	c, err := r.ReadByte()
+	switch {
+	case err == nil && c == '\n':
+		msg.raw = append(msg.raw, '\n')
+		return msg, false, nil
+	case errors.Is(err, io.EOF):
+		// Поток закончился сразу после тела: запрос валиден, но новых
+		// запросов не будет.
+		return msg, true, nil
+	case err != nil:
+		return nil, false, fmt.Errorf("символ конца строки после тела запроса: %w", err)
+	default:
+		return nil, false, fmt.Errorf("после тела запроса ожидался перевод строки, получен %q (0x%02x)", c, c)
 	}
-	return readMessage(r, first)
 }
 
-// readMessage читает вторую половину сообщения: "<длина> <body>", где
-// <длина> — количество байт в <body> (пп. 7.1, 8.2).
+// readMessage читает вторую половину запроса: "<длина> <body>", где
+// <длина> — количество байт в <body> (п. 7.1).
 func readMessage(r *bufio.Reader, first string) (*message, error) {
 	lenField, err := readField(r)
 	if err != nil {
